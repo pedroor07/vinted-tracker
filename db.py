@@ -17,6 +17,7 @@ COLUMNAS_DDL = """
     producto           TEXT NOT NULL,
     marca              TEXT NOT NULL,
     color              TEXT NOT NULL,
+    talla              TEXT NOT NULL DEFAULT 'sintalla',
     fecha_publicacion  TEXT NOT NULL,            -- AAAA-MM-DD
     precio_compra      DOUBLE PRECISION NOT NULL,
     estado             TEXT NOT NULL DEFAULT 'en_venta',  -- en_venta | vendida
@@ -76,6 +77,17 @@ class Conexion:
     def commit(self):
         self.raw.commit()
 
+    def asegurar_columna(self, tabla, columna, definicion):
+        """Añade una columna si la tabla ya existía sin ella (sin perder datos)."""
+        if self.tipo == "postgres":
+            self.ejecutar(
+                f"ALTER TABLE {tabla} ADD COLUMN IF NOT EXISTS {columna} {definicion}"
+            )
+        else:
+            existentes = [r[1] for r in self.ejecutar(f"PRAGMA table_info({tabla})").fetchall()]
+            if columna not in existentes:
+                self.ejecutar(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
+
     def fila(self, sql, params=()):
         """Devuelve una fila como diccionario, o None."""
         cur = self.ejecutar(sql, params)
@@ -108,6 +120,7 @@ def conectar(url=None, ruta=DB_PATH):
             "CREATE TABLE IF NOT EXISTS prendas ("
             "id BIGSERIAL PRIMARY KEY, " + COLUMNAS_DDL + ")"
         )
+        con.asegurar_columna("prendas", "talla", "TEXT NOT NULL DEFAULT 'sintalla'")
         # Seguridad en Supabase: bloquea el acceso público por su API.
         # (Tu app se conecta como propietario y no se ve afectada.)
         con.ejecutar("ALTER TABLE prendas ENABLE ROW LEVEL SECURITY")
@@ -117,6 +130,7 @@ def conectar(url=None, ruta=DB_PATH):
             "CREATE TABLE IF NOT EXISTS prendas ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, " + COLUMNAS_DDL + ")"
         )
+        con.asegurar_columna("prendas", "talla", "TEXT NOT NULL DEFAULT 'sintalla'")
     con.commit()
     return con
 
@@ -142,20 +156,33 @@ def parsear_fecha(texto):
     )
 
 
+TALLA_POR_DEFECTO = "sintalla"
+
+
 def parsear_etiqueta(etiqueta):
-    """'jersey_nike_azul_2024-11-15' -> (producto, marca, color, fecha)."""
+    """'jersey_nike_azul_m_2024-11-15' -> (producto, marca, color, talla, fecha).
+
+    También acepta la etiqueta sin talla (producto_marca_color_fecha); en ese
+    caso la talla queda como 'sintalla'.
+    """
     partes = etiqueta.strip().split("_")
-    if len(partes) != 4:
+    if len(partes) == 5:
+        producto, marca, color, talla, fecha = partes
+    elif len(partes) == 4:
+        producto, marca, color, fecha = partes
+        talla = TALLA_POR_DEFECTO
+    else:
         raise ValueError(
-            "La etiqueta debe tener 4 partes separadas por '_': "
-            "producto_marca_color_fecha (ej: jersey_nike_azul_2024-11-15). "
+            "La etiqueta debe tener 5 partes separadas por '_': "
+            "producto_marca_color_talla_fecha (ej: jersey_nike_azul_m_2024-11-15). "
             "Si la marca tiene varias palabras, escríbela junta (ralphlauren)."
         )
-    producto, marca, color, fecha = partes
-    producto, marca, color = (limpiar_texto(p) for p in (producto, marca, color))
-    if not (producto and marca and color):
-        raise ValueError("Producto, marca y color no pueden estar vacíos.")
-    return producto, marca, color, parsear_fecha(fecha)
+    producto, marca, color, talla = (
+        limpiar_texto(p) for p in (producto, marca, color, talla)
+    )
+    if not (producto and marca and color and talla):
+        raise ValueError("Producto, marca, color y talla no pueden estar vacíos.")
+    return producto, marca, color, talla, parsear_fecha(fecha)
 
 
 def formatear_id(n):
@@ -163,7 +190,10 @@ def formatear_id(n):
 
 
 def etiqueta_de_fila(fila):
-    return f"{fila['producto']}_{fila['marca']}_{fila['color']}_{fila['fecha_publicacion']}"
+    return (
+        f"{fila['producto']}_{fila['marca']}_{fila['color']}_"
+        f"{fila['talla']}_{fila['fecha_publicacion']}"
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -175,13 +205,13 @@ def anadir_prendas(con, etiqueta, precio_compra, cantidad=1):
         raise ValueError("El precio de compra no puede ser negativo.")
     if cantidad < 1:
         raise ValueError("La cantidad debe ser al menos 1.")
-    producto, marca, color, fecha = parsear_etiqueta(etiqueta)
+    producto, marca, color, talla, fecha = parsear_etiqueta(etiqueta)
     ids = []
     for _ in range(cantidad):
         cur = con.ejecutar(
-            "INSERT INTO prendas (producto, marca, color, fecha_publicacion, precio_compra) "
-            "VALUES (?, ?, ?, ?, ?) RETURNING id",
-            (producto, marca, color, fecha.isoformat(), float(precio_compra)),
+            "INSERT INTO prendas (producto, marca, color, talla, fecha_publicacion, precio_compra) "
+            "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            (producto, marca, color, talla, fecha.isoformat(), float(precio_compra)),
         )
         ids.append(cur.fetchone()[0])
     con.commit()
@@ -294,3 +324,61 @@ def resumen_global(df, v):
         "rentabilidad_media": float(v["rentabilidad_%"].mean()),
         "dias_medios": float(v["dias_hasta_venta"].mean()),
     }
+
+
+# ----------------------------------------------------------------------------
+# Análisis visual y resumen de stock
+# ----------------------------------------------------------------------------
+# nombre en pantalla -> (columna calculada, ¿mayor es mejor?, unidad)
+MEDIDAS = {
+    "Rentabilidad media (%)": ("rentabilidad_media_pct", True, "%"),
+    "Beneficio neto medio (€)": ("beneficio_neto_medio", True, "€"),
+    "Beneficio neto total (€)": ("beneficio_neto_total", True, "€"),
+    "Margen medio (%)": ("margen_medio_pct", True, "%"),
+    "Días medios hasta vender": ("dias_medios_venta", False, "días"),
+    "Número de prendas vendidas": ("vendidas", True, ""),
+}
+
+
+def datos_grafico(v, columna, medida, min_ventas=1, top=10):
+    """Grupos ordenados de mejor a peor según la medida elegida.
+
+    Devuelve columnas: grupo, valor, vendidas. El primero es el mejor.
+    """
+    if v.empty:
+        return pd.DataFrame(columns=["grupo", "valor", "vendidas"])
+    col, mayor_es_mejor, _ = MEDIDAS[medida]
+    est = estadisticas_por(v, columna)
+    est = est[est["vendidas"] >= min_ventas].dropna(subset=[col])
+    if est.empty:
+        return pd.DataFrame(columns=["grupo", "valor", "vendidas"])
+    est = est.sort_values(col, ascending=not mayor_es_mejor).head(top)
+    out = est[[col, "vendidas"]].copy()
+    out.columns = ["valor", "vendidas"]
+    out.index.name = "grupo"
+    return out.reset_index()
+
+
+def resumen_stock_por(stock, columna, hoy=None):
+    """Prendas en venta agrupadas por producto, marca, color o talla."""
+    if stock.empty:
+        return stock
+    s = stock.copy()
+    hoy = pd.Timestamp(hoy or date.today())
+    s["dias_en_venta"] = (hoy - pd.to_datetime(s["fecha_publicacion"])).dt.days
+    g = s.groupby(columna).agg(
+        prendas=("id", "count"),
+        dinero_invertido=("precio_compra", "sum"),
+        precio_compra_medio=("precio_compra", "mean"),
+        dias_medios_en_venta=("dias_en_venta", "mean"),
+    )
+    return g.round(2).sort_values("prendas", ascending=False)
+
+
+def fechas_es(df, columnas=("fecha_publicacion", "fecha_venta")):
+    """Copia del DataFrame con las fechas como DD/MM/AAAA (solo para mostrar)."""
+    out = df.copy()
+    for c in columnas:
+        if c in out.columns:
+            out[c] = pd.to_datetime(out[c]).dt.strftime("%d/%m/%Y")
+    return out
