@@ -53,6 +53,16 @@ def obtener_conexion(url):
 pedir_contrasena()
 
 URL_BASE_DATOS = leer_secreto("DATABASE_URL")
+
+# En Streamlit Cloud los archivos locales se borran al reiniciar: sin base de
+# datos online NO se debe usar la app, o perderías los datos.
+if not URL_BASE_DATOS and os.path.exists("/mount/src"):
+    st.error(
+        "Falta DATABASE_URL en los Secrets, así que la app no puede guardar datos "
+        "de forma permanente. En Streamlit: Manage app > Settings > Secrets, "
+        "pega APP_PASSWORD y DATABASE_URL (ver secrets_ejemplo.txt) y guarda."
+    )
+    st.stop()
 try:
     con = obtener_conexion(URL_BASE_DATOS)
 except Exception as e:

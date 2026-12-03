@@ -42,7 +42,7 @@ class Conexion:
 
     def _abrir(self):
         if self.tipo == "sqlite":
-            return sqlite3.connect(self.destino)
+            return sqlite3.connect(self.destino, check_same_thread=False)
         import psycopg2  # solo hace falta si usas la base de datos online
 
         return psycopg2.connect(self.destino, connect_timeout=15)
