@@ -246,6 +246,40 @@ def devolver_a_venta(con, prenda_id):
     con.commit()
 
 
+def editar_prenda(con, prenda_id, precio_compra=None, precio_venta=None,
+                  gastos=None, fecha_venta=None):
+    """Corrige datos de una prenda. Los campos de venta solo se aplican si está vendida."""
+    fila = con.fila("SELECT * FROM prendas WHERE id = ?", (int(prenda_id),))
+    if fila is None:
+        raise ValueError(f"No existe la prenda {formatear_id(prenda_id)}.")
+    for nombre, valor in (("El precio de compra", precio_compra),
+                          ("El precio de venta", precio_venta), ("Los gastos", gastos)):
+        if valor is not None and valor < 0:
+            raise ValueError(f"{nombre} no puede ser negativo." if nombre.startswith("El")
+                             else f"{nombre} no pueden ser negativos.")
+    nuevos = {}
+    if precio_compra is not None:
+        nuevos["precio_compra"] = float(precio_compra)
+    if fila["estado"] == "vendida":
+        if precio_venta is not None:
+            nuevos["precio_venta"] = float(precio_venta)
+        if gastos is not None:
+            nuevos["gastos"] = float(gastos)
+        if fecha_venta is not None:
+            if isinstance(fecha_venta, str):
+                fecha_venta = parsear_fecha(fecha_venta)
+            if fecha_venta < date.fromisoformat(fila["fecha_publicacion"]):
+                raise ValueError("La fecha de venta no puede ser anterior a la de publicación.")
+            nuevos["fecha_venta"] = fecha_venta.isoformat()
+    if not nuevos:
+        return
+    campos = ", ".join(f"{k}=?" for k in nuevos)
+    con.ejecutar(
+        f"UPDATE prendas SET {campos} WHERE id=?", (*nuevos.values(), int(prenda_id))
+    )
+    con.commit()
+
+
 def eliminar_prenda(con, prenda_id):
     con.ejecutar("DELETE FROM prendas WHERE id=?", (int(prenda_id),))
     con.commit()
@@ -382,3 +416,178 @@ def fechas_es(df, columnas=("fecha_publicacion", "fecha_venta")):
         if c in out.columns:
             out[c] = pd.to_datetime(out[c]).dt.strftime("%d/%m/%Y")
     return out
+
+
+# ----------------------------------------------------------------------------
+# Comparativas entre periodos (día, semana, mes, año) según la fecha de VENTA
+# ----------------------------------------------------------------------------
+TIPOS_PERIODO = ["Día", "Semana", "Mes", "Año"]
+MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun",
+            "jul", "ago", "sep", "oct", "nov", "dic"]
+
+# nombre en pantalla -> (columna, ¿mayor es mejor?, unidad)
+MEDIDAS_PERIODO = {
+    "Facturación (€)": ("facturacion", True, "€"),
+    "Beneficio neto (€)": ("beneficio_neto", True, "€"),
+    "Rentabilidad media (%)": ("rentabilidad_media", True, "%"),
+    "Margen medio (%)": ("margen_medio", True, "%"),
+    "Prendas vendidas": ("ventas", True, ""),
+    "Beneficio medio por prenda (€)": ("beneficio_medio", True, "€"),
+    "Días medios hasta vender": ("dias_medios", False, "días"),
+}
+
+
+def claves_periodo(fechas, tipo):
+    """Devuelve (clave ordenable, texto para mostrar) del periodo de cada fecha."""
+    f = pd.to_datetime(fechas)
+    if tipo == "Día":
+        inicio = f.dt.normalize()
+        texto = inicio.dt.strftime("%d/%m/%Y")
+    elif tipo == "Semana":
+        inicio = (f - pd.to_timedelta(f.dt.weekday, unit="D")).dt.normalize()
+        texto = "Sem. " + inicio.dt.strftime("%d/%m/%Y")
+    elif tipo == "Mes":
+        inicio = f.dt.to_period("M").dt.to_timestamp()
+        texto = inicio.dt.month.map(lambda m: MESES_ES[m - 1]) + " " + inicio.dt.year.astype(str)
+    elif tipo == "Año":
+        inicio = f.dt.to_period("Y").dt.to_timestamp()
+        texto = inicio.dt.year.astype(str)
+    else:
+        raise ValueError(f"Periodo no válido: {tipo}")
+    return inicio.dt.strftime("%Y-%m-%d"), texto
+
+
+def _medidas(g):
+    """Agregaciones comunes a cualquier grupo de ventas."""
+    return g.agg(
+        ventas=("id", "count"),
+        facturacion=("precio_venta", "sum"),
+        gastos_total=("gastos", "sum"),
+        coste_total=("precio_compra", "sum"),
+        beneficio_neto=("beneficio_neto", "sum"),
+        beneficio_medio=("beneficio_neto", "mean"),
+        rentabilidad_media=("rentabilidad_%", "mean"),
+        margen_medio=("margen_%", "mean"),
+        dias_medios=("dias_hasta_venta", "mean"),
+    )
+
+
+def metricas_por_periodo(v, tipo, desglose=None, rellenar=True):
+    """Tabla de medidas por periodo (ordenada de más antiguo a más reciente).
+
+    Con 'desglose' (marca, color, talla, producto) hay una fila por periodo y
+    grupo. Sin desglose, y con rellenar=True, los periodos sin ventas
+    aparecen con 0 para que el gráfico no se salte días, semanas o meses.
+    """
+    if v.empty:
+        return pd.DataFrame()
+    w = v.copy()
+    w["periodo"], w["periodo_txt"] = claves_periodo(w["fecha_venta"], tipo)
+    claves = ["periodo", "periodo_txt"] + ([desglose] if desglose else [])
+    g = _medidas(w.groupby(claves)).reset_index()
+
+    if rellenar and not desglose:
+        fechas = pd.to_datetime(w["fecha_venta"])
+        ini, fin = fechas.min().normalize(), fechas.max().normalize()
+        if tipo == "Día":
+            rango = pd.date_range(ini, fin, freq="D")
+        elif tipo == "Semana":
+            rango = pd.date_range(ini - pd.Timedelta(days=ini.weekday()), fin, freq="7D")
+        elif tipo == "Mes":
+            rango = pd.date_range(ini.to_period("M").to_timestamp(), fin, freq="MS")
+        else:
+            rango = pd.date_range(ini.to_period("Y").to_timestamp(), fin, freq="YS")
+        k, t = claves_periodo(pd.Series(rango), tipo)
+        todos = pd.DataFrame({"periodo": k, "periodo_txt": t}).drop_duplicates()
+        g = todos.merge(g, on=["periodo", "periodo_txt"], how="left")
+        for c in ("ventas", "facturacion", "gastos_total", "coste_total", "beneficio_neto"):
+            g[c] = g[c].fillna(0)
+        g["ventas"] = g["ventas"].astype(int)
+    return g.sort_values(["periodo"] + ([desglose] if desglose else [])).reset_index(drop=True)
+
+
+def mejores_periodos(tabla):
+    """Para cada medida, el periodo con mejor resultado: {medida: (periodo, valor, unidad)}."""
+    out = {}
+    if tabla.empty:
+        return out
+    t = tabla[tabla["ventas"] > 0]
+    for nombre, (col, mayor_es_mejor, unidad) in MEDIDAS_PERIODO.items():
+        s = t[col].dropna()
+        if s.empty:
+            continue
+        idx = s.idxmax() if mayor_es_mejor else s.idxmin()
+        out[nombre] = (t.loc[idx, "periodo_txt"], float(s.loc[idx]), unidad)
+    return out
+
+
+def ventas_en_periodo(v, tipo, clave):
+    """Ventas cuya fecha de venta cae en el periodo con esa clave."""
+    if v.empty:
+        return v
+    k, _ = claves_periodo(v["fecha_venta"], tipo)
+    return v[k == clave]
+
+
+def periodos_disponibles(v, tipo):
+    """Periodos con al menos una venta: DataFrame(periodo, periodo_txt), de antiguo a reciente."""
+    if v.empty:
+        return pd.DataFrame(columns=["periodo", "periodo_txt"])
+    k, t = claves_periodo(v["fecha_venta"], tipo)
+    return (
+        pd.DataFrame({"periodo": k, "periodo_txt": t})
+        .drop_duplicates()
+        .sort_values("periodo")
+        .reset_index(drop=True)
+    )
+
+
+def resumen_periodo(sub):
+    """Medidas globales de un conjunto de ventas (un periodo)."""
+    if sub.empty:
+        return {"ventas": 0, "facturacion": 0.0, "beneficio_neto": 0.0,
+                "beneficio_medio": float("nan"), "rentabilidad_media": float("nan"),
+                "margen_medio": float("nan"), "dias_medios": float("nan")}
+    return {
+        "ventas": int(len(sub)),
+        "facturacion": float(sub["precio_venta"].sum()),
+        "beneficio_neto": float(sub["beneficio_neto"].sum()),
+        "beneficio_medio": float(sub["beneficio_neto"].mean()),
+        "rentabilidad_media": float(sub["rentabilidad_%"].mean()),
+        "margen_medio": float(sub["margen_%"].mean()),
+        "dias_medios": float(sub["dias_hasta_venta"].mean()),
+    }
+
+
+def top_en_periodo(sub, columna, top=5):
+    """Lo más vendido de un periodo por producto, marca, color o talla."""
+    if sub.empty:
+        return pd.DataFrame()
+    g = _medidas(sub.groupby(columna))[
+        ["ventas", "facturacion", "beneficio_neto", "rentabilidad_media"]
+    ]
+    return g.sort_values(["ventas", "beneficio_neto"], ascending=False).head(top).round(2)
+
+
+def comparar_categoria(sub_a, sub_b, columna, medida, etiqueta_a, etiqueta_b, top=10):
+    """Compara dos periodos por categoría. Devuelve (ancho, largo).
+
+    ancho: una fila por grupo y una columna por periodo (para tabla).
+    largo: grupo, periodo, valor (para gráfico agrupado).
+    """
+    col, _, _ = MEDIDAS_PERIODO[medida]
+    vacio = pd.DataFrame(columns=["grupo", "periodo", "valor"])
+    partes = {}
+    for nombre, sub in ((etiqueta_a, sub_a), (etiqueta_b, sub_b)):
+        if not sub.empty:
+            partes[nombre] = _medidas(sub.groupby(columna))[col]
+    if not partes:
+        return pd.DataFrame(), vacio
+    ancho = pd.DataFrame({n: partes.get(n, pd.Series(dtype=float)) for n in (etiqueta_a, etiqueta_b)})
+    if col in ("ventas", "facturacion", "beneficio_neto"):
+        ancho = ancho.fillna(0)     # sin ventas = 0; en las medias se deja vacío
+    orden = ancho.max(axis=1).sort_values(ascending=False).head(top).index
+    ancho = ancho.loc[orden].round(2)
+    ancho.index.name = "grupo"
+    largo = ancho.reset_index().melt(id_vars="grupo", var_name="periodo", value_name="valor")
+    return ancho.reset_index(), largo.dropna(subset=["valor"])

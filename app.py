@@ -42,6 +42,14 @@ NOMBRES = {
     "rentabilidad_media_pct": "Rentabilidad media (%)",
     "margen_medio_pct": "Margen medio (%)",
     "dias_medios_venta": "Días medios hasta vender",
+    "periodo_txt": "Periodo",
+    "grupo": "Grupo",
+    "ventas": "Ventas",
+    "facturacion": "Facturación (€)",
+    "beneficio_medio": "Beneficio medio (€)",
+    "rentabilidad_media": "Rentabilidad media (%)",
+    "margen_medio": "Margen medio (%)",
+    "dias_medios": "Días medios hasta vender",
 }
 
 
@@ -148,7 +156,23 @@ def mostrar_error(e):
     st.error(str(e))
 
 
-def filtros(df, clave):
+def avisar(texto):
+    """Guarda un mensaje y recarga la página para que se vea tras actualizar los datos."""
+    st.session_state["mensaje"] = texto
+    st.rerun()
+
+
+def delta_texto(diferencia, unidad):
+    if unidad == "€":
+        return f"{diferencia:+,.2f} €"
+    if unidad == "%":
+        return f"{diferencia:+.1f} pp"
+    if unidad == "días":
+        return f"{diferencia:+.1f} días"
+    return f"{diferencia:+.0f}"
+
+
+def filtros(df, clave, con_fecha=True):
     """Filtros por producto, marca, color, talla y (opcional) fecha de publicación."""
     if df.empty:
         return df
@@ -169,7 +193,7 @@ def filtros(df, clave):
         out = out[out["talla"].isin(tallas)]
 
     # Por defecto NO se filtra por fecha. Solo si marcas la casilla.
-    if st.checkbox("Filtrar por fecha de publicación", key=f"{clave}_usar_fecha"):
+    if con_fecha and st.checkbox("Filtrar por fecha de publicación", key=f"{clave}_usar_fecha"):
         fechas = pd.to_datetime(df["fecha_publicacion"])
         minimo, maximo = fechas.min().date(), fechas.max().date()
         # La clave incluye el rango para que el selector se actualice
@@ -189,16 +213,19 @@ def filtros(df, clave):
 
 
 def grafico_barras(datos, categoria, valor, titulo_x, ascendente=False,
-                   resaltar_primero=False, decimales=1, extra_tooltip=None):
+                   resaltar_primero=False, decimales=1, extra_tooltip=None,
+                   entero=False):
     """Barras horizontales ordenadas. La primera fila de 'datos' es la mejor."""
     try:
         import altair as alt
 
         orden = "x" if ascendente else "-x"
+        # Contar prendas: el eje solo muestra números enteros (no hay media prenda)
+        eje_x = alt.Axis(tickMinStep=1, format="d") if entero else alt.Axis()
         tooltip = [categoria, valor] + (extra_tooltip or [])
         base = alt.Chart(datos).encode(
             y=alt.Y(f"{categoria}:N", sort=orden, title=None),
-            x=alt.X(f"{valor}:Q", title=titulo_x),
+            x=alt.X(f"{valor}:Q", title=titulo_x, axis=eje_x),
         )
         if resaltar_primero and len(datos) > 0:
             mejor = datos.iloc[0][categoria]
@@ -218,6 +245,61 @@ def grafico_barras(datos, categoria, valor, titulo_x, ascendente=False,
         st.bar_chart(datos.set_index(categoria)[valor])
 
 
+def grafico_periodos(tabla, valor, titulo, mayor_es_mejor=True, entero=False, desglose=None):
+    """Evolución por periodos. Sin desglose: barras (el mejor periodo en verde).
+    Con desglose: una línea por grupo."""
+    orden = list(dict.fromkeys(tabla["periodo_txt"]))  # ya viene en orden cronológico
+    try:
+        import altair as alt
+
+        eje_y = alt.Axis(tickMinStep=1, format="d") if entero else alt.Axis()
+        x = alt.X("periodo_txt:N", sort=orden, title=None, axis=alt.Axis(labelAngle=-45))
+        y = alt.Y(f"{valor}:Q", title=titulo, axis=eje_y)
+        if desglose:
+            graf = alt.Chart(tabla).mark_line(point=True).encode(
+                x=x, y=y,
+                color=alt.Color(f"{desglose}:N", title=desglose.capitalize()),
+                tooltip=["periodo_txt", desglose, valor, "ventas"],
+            )
+        else:
+            serie = tabla.loc[tabla["ventas"] > 0, valor].dropna()
+            mejor = None
+            if not serie.empty:
+                idx = serie.idxmax() if mayor_es_mejor else serie.idxmin()
+                mejor = tabla.loc[idx, "periodo_txt"]
+            color = alt.condition(
+                alt.datum.periodo_txt == mejor, alt.value("#2e7d32"), alt.value("#4c78a8")
+            )
+            graf = alt.Chart(tabla).mark_bar().encode(
+                x=x, y=y, color=color, tooltip=["periodo_txt", valor, "ventas"]
+            )
+        ancho_total(st.altair_chart, graf)
+    except Exception:  # noqa: BLE001  (plan B si falla la librería de gráficos)
+        if desglose:
+            ancho = tabla.pivot_table(index="periodo_txt", columns=desglose, values=valor)
+            st.line_chart(ancho.reindex(orden))
+        else:
+            st.bar_chart(tabla.set_index("periodo_txt")[valor])
+
+
+def grafico_comparacion(largo, ancho, titulo, entero=False):
+    """Barras agrupadas: cada categoría con una barra por periodo (A y B)."""
+    try:
+        import altair as alt
+
+        eje_x = alt.Axis(tickMinStep=1, format="d") if entero else alt.Axis()
+        graf = alt.Chart(largo).mark_bar().encode(
+            y=alt.Y("grupo:N", sort=list(ancho["grupo"]), title=None),
+            yOffset="periodo:N",
+            x=alt.X("valor:Q", title=titulo, axis=eje_x),
+            color=alt.Color("periodo:N", title="Periodo"),
+            tooltip=["grupo", "periodo", "valor"],
+        )
+        ancho_total(st.altair_chart, graf)
+    except Exception:  # noqa: BLE001
+        st.bar_chart(ancho.set_index("grupo"))
+
+
 # ----------------------------------------------------------------------------
 # Datos
 # ----------------------------------------------------------------------------
@@ -230,6 +312,9 @@ st.caption(
     + ("☁️ base de datos online" if URL_BASE_DATOS else "💾 archivo local (vinted.db)")
 )
 
+if st.session_state.get("mensaje"):
+    st.success(st.session_state.pop("mensaje"))
+
 resumen = db.resumen_global(todas, ventas)
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("En venta", resumen["prendas_en_venta"])
@@ -238,8 +323,8 @@ m3.metric("Vendidas", resumen["prendas_vendidas"])
 m4.metric("Beneficio neto total", euros(resumen["beneficio_total"]))
 m5.metric("Días medios hasta vender", f"{resumen['dias_medios']:.1f}")
 
-tab_add, tab_stock, tab_sold, tab_analisis = st.tabs(
-    ["➕ Añadir prendas", "🛍️ En venta", "✅ Vendidas", "📊 Análisis"]
+tab_add, tab_stock, tab_sold, tab_analisis, tab_comp = st.tabs(
+    ["➕ Añadir prendas", "🛍️ En venta", "✅ Vendidas", "📊 Análisis", "📅 Comparativas"]
 )
 
 # ----------------------------------------------------------------------------
@@ -263,8 +348,7 @@ with tab_add:
         try:
             ids = db.anadir_prendas(con, etiqueta, precio_compra, int(cantidad))
             lista = ", ".join(db.formatear_id(i) for i in ids)
-            st.success(f"Añadida(s) con ID: {lista}")
-            st.rerun()
+            avisar(f"Añadida(s) con ID: {lista}")
         except ValueError as e:
             mostrar_error(e)
 
@@ -323,6 +407,7 @@ with tab_stock:
             grafico_barras(
                 datos, "grupo", "valor", medida_stock,
                 decimales=0 if columna_stock == "prendas" else 1,
+                entero=(columna_stock == "prendas"),
             )
             with st.expander("Ver tabla del stock por categoría"):
                 tabla_res = res.reset_index()
@@ -340,8 +425,7 @@ with tab_stock:
             if vender:
                 try:
                     db.marcar_vendida(con, opciones[elegida], precio_venta, fecha_venta, gastos)
-                    st.success("Venta registrada.")
-                    st.rerun()
+                    avisar("Venta registrada.")
                 except ValueError as e:
                     mostrar_error(e)
 
@@ -414,6 +498,7 @@ with tab_analisis:
                     resaltar_primero=True,
                     decimales=0 if columna == "vendidas" else 1,
                     extra_tooltip=["vendidas"],
+                    entero=(columna == "vendidas"),
                 )
                 if not mayor_es_mejor:
                     st.caption("En esta medida **menos es mejor**: arriba están los que se venden más rápido.")
@@ -428,6 +513,150 @@ with tab_analisis:
                 mostrar_tabla(tabla)
 
 # ----------------------------------------------------------------------------
+# Comparativas entre periodos
+# ----------------------------------------------------------------------------
+NOMBRE_CAT = {"producto": "Tipo de prenda"}
+
+with tab_comp:
+    st.subheader("Comparativas entre periodos")
+    st.caption(
+        "Los periodos se calculan con la **fecha de venta**. "
+        "Facturación = suma de los precios de venta."
+    )
+    if ventas.empty:
+        st.info("Las comparativas aparecerán cuando registres ventas.")
+    else:
+        with st.expander("Filtros opcionales (limitan qué ventas se comparan)"):
+            base_c = filtros(ventas, "comp", con_fecha=False)
+
+        if base_c.empty:
+            st.warning("Ninguna prenda cumple esos filtros.")
+        else:
+            c1, c2, c3, c4 = st.columns(4)
+            tipo = c1.selectbox("Periodo", db.TIPOS_PERIODO, index=2, key="comp_tipo")
+            medida_p = c2.selectbox("Medida", list(db.MEDIDAS_PERIODO.keys()), key="comp_medida")
+            desglose = c3.selectbox(
+                "Desglosar por",
+                ["(sin desglose)", "marca", "color", "talla", "producto"],
+                format_func=lambda x: "Sin desglose" if x.startswith("(") else NOMBRE_CAT.get(x, x.capitalize()),
+                key="comp_desglose",
+            )
+            n_periodos = c4.number_input(
+                "Últimos periodos a mostrar", min_value=1, max_value=366, value=12, step=1,
+                key="comp_n",
+            )
+
+            col_p, mayor_p, unidad_p = db.MEDIDAS_PERIODO[medida_p]
+            total = db.metricas_por_periodo(base_c, tipo)
+            visible = total.tail(int(n_periodos))
+
+            # --- Mejores periodos ---
+            mejores = db.mejores_periodos(visible)
+            destacados = ["Facturación (€)", "Beneficio neto (€)", "Rentabilidad media (%)", "Prendas vendidas"]
+            cols_m = st.columns(len(destacados))
+            for cm, nombre in zip(cols_m, destacados):
+                if nombre in mejores:
+                    periodo, valor, unidad = mejores[nombre]
+                    cm.metric(f"🏆 {nombre}", periodo)
+                    cm.caption(formatear_valor(valor, unidad))
+
+            # --- Gráfico de evolución ---
+            if desglose.startswith("("):
+                grafico_periodos(
+                    visible, col_p, medida_p, mayor_p, entero=(col_p == "ventas")
+                )
+                st.caption("En verde, el mejor periodo para esta medida."
+                           if mayor_p else "En verde, el periodo con menos días hasta vender.")
+            else:
+                td = db.metricas_por_periodo(base_c, tipo, desglose=desglose)
+                td = td[td["periodo"].isin(visible["periodo"])]
+                # Para que el gráfico se lea bien, solo los 8 grupos con más ventas
+                top_grupos = td.groupby(desglose)["ventas"].sum().nlargest(8).index
+                td = td[td[desglose].isin(top_grupos)]
+                grafico_periodos(
+                    td, col_p, medida_p, mayor_p, entero=(col_p == "ventas"), desglose=desglose
+                )
+                st.caption("Se muestran los 8 grupos con más ventas. Un periodo sin línea es que ese grupo no vendió.")
+
+            with st.expander("Ver tabla de todos los periodos"):
+                mostrar_tabla(
+                    visible.round(2),
+                    ["periodo_txt", "ventas", "facturacion", "beneficio_neto",
+                     "beneficio_medio", "rentabilidad_media", "margen_medio", "dias_medios"],
+                )
+
+            # --- Comparar dos periodos ---
+            st.markdown("#### Comparar dos periodos")
+            disp = db.periodos_disponibles(base_c, tipo)
+            opciones_p = list(disp["periodo_txt"])
+            claves_p = dict(zip(disp["periodo_txt"], disp["periodo"]))
+            ca, cb = st.columns(2)
+            a_txt = ca.selectbox("Periodo A", opciones_p, index=max(len(opciones_p) - 2, 0), key=f"comp_a_{tipo}")
+            b_txt = cb.selectbox("Periodo B", opciones_p, index=len(opciones_p) - 1, key=f"comp_b_{tipo}")
+            etiqueta_a, etiqueta_b = f"A · {a_txt}", f"B · {b_txt}"
+            sub_a = db.ventas_en_periodo(base_c, tipo, claves_p[a_txt])
+            sub_b = db.ventas_en_periodo(base_c, tipo, claves_p[b_txt])
+            ra, rb = db.resumen_periodo(sub_a), db.resumen_periodo(sub_b)
+
+            comparadas = [
+                ("Facturación (€)", "facturacion"),
+                ("Beneficio neto (€)", "beneficio_neto"),
+                ("Rentabilidad media (%)", "rentabilidad_media"),
+                ("Prendas vendidas", "ventas"),
+                ("Beneficio medio por prenda (€)", "beneficio_medio"),
+                ("Días medios hasta vender", "dias_medios"),
+            ]
+            cols_c = st.columns(3)
+            for i, (nombre, clave) in enumerate(comparadas):
+                _, mayor, unidad = db.MEDIDAS_PERIODO[nombre]
+                va, vb = ra[clave], rb[clave]
+                delta = None if (pd.isna(va) or pd.isna(vb)) else delta_texto(vb - va, unidad)
+                cols_c[i % 3].metric(
+                    f"{nombre} · B",
+                    "—" if pd.isna(vb) else formatear_valor(vb, unidad),
+                    delta=delta,
+                    delta_color="normal" if mayor else "inverse",
+                )
+                cols_c[i % 3].caption(f"A: {'—' if pd.isna(va) else formatear_valor(va, unidad)}")
+            st.caption("La variación es B respecto a A (en % se indica en puntos porcentuales, pp).")
+
+            # --- Lo más vendido en cada periodo ---
+            st.markdown("#### Lo más vendido en cada periodo")
+            pestanas = st.tabs(["Marcas", "Tipos de prenda", "Tallas", "Colores"])
+            for pestana, categoria in zip(pestanas, ["marca", "producto", "talla", "color"]):
+                with pestana:
+                    col_a, col_b = st.columns(2)
+                    for columna_ui, etiqueta, sub in ((col_a, etiqueta_a, sub_a), (col_b, etiqueta_b, sub_b)):
+                        with columna_ui:
+                            st.markdown(f"**{etiqueta}**")
+                            top_tabla = db.top_en_periodo(sub, categoria)
+                            if top_tabla.empty:
+                                st.info("Sin ventas en este periodo.")
+                            else:
+                                mostrar_tabla(top_tabla.reset_index())
+
+            # --- Gráfico comparativo A vs B ---
+            st.markdown("#### Gráfico comparativo A vs B")
+            g1, g2 = st.columns(2)
+            cat = g1.selectbox(
+                "Comparar por",
+                ["marca", "color", "talla", "producto"],
+                format_func=lambda x: NOMBRE_CAT.get(x, x.capitalize()),
+                key="comp_cat",
+            )
+            med_c = g2.selectbox("Medida", list(db.MEDIDAS_PERIODO.keys()), key="comp_med_cat")
+            ancho_c, largo_c = db.comparar_categoria(sub_a, sub_b, cat, med_c, etiqueta_a, etiqueta_b, top=10)
+            if largo_c.empty:
+                st.info("No hay datos para comparar con esos periodos.")
+            else:
+                grafico_comparacion(
+                    largo_c, ancho_c, med_c,
+                    entero=(db.MEDIDAS_PERIODO[med_c][0] == "ventas"),
+                )
+                with st.expander("Ver tabla de la comparación"):
+                    mostrar_tabla(ancho_c)
+
+# ----------------------------------------------------------------------------
 # Corregir errores
 # ----------------------------------------------------------------------------
 with st.expander("🛠️ Corregir errores"):
@@ -437,10 +666,45 @@ with st.expander("🛠️ Corregir errores"):
         opciones = {f"{r.ID} · {r.etiqueta} · {r.estado}": r for r in todas.itertuples()}
         elegida = st.selectbox("Prenda", list(opciones.keys()), key="corregir")
         fila = opciones[elegida]
+        vendida = fila.estado == "vendida"
+
+        st.markdown("**Editar datos**")
+        with st.form(f"form_editar_{fila.id}"):
+            nuevo_compra = st.number_input(
+                "Precio de compra (€)", min_value=0.0, step=0.5, format="%.2f",
+                value=float(fila.precio_compra), key=f"ed_compra_{fila.id}",
+            )
+            nuevo_venta = nuevos_gastos = nueva_fecha = None
+            if vendida:
+                e1, e2, e3 = st.columns(3)
+                nuevo_venta = e1.number_input(
+                    "Precio de venta (€)", min_value=0.0, step=0.5, format="%.2f",
+                    value=float(fila.precio_venta), key=f"ed_venta_{fila.id}",
+                )
+                nuevos_gastos = e2.number_input(
+                    "Gastos (€)", min_value=0.0, step=0.5, format="%.2f",
+                    value=float(fila.gastos or 0), key=f"ed_gastos_{fila.id}",
+                )
+                nueva_fecha = e3.date_input(
+                    "Fecha de venta", value=date.fromisoformat(str(fila.fecha_venta)),
+                    format="DD/MM/YYYY", key=f"ed_fecha_{fila.id}",
+                )
+            guardar = st.form_submit_button("Guardar cambios")
+        if guardar:
+            try:
+                db.editar_prenda(
+                    con, fila.id, precio_compra=nuevo_compra, precio_venta=nuevo_venta,
+                    gastos=nuevos_gastos, fecha_venta=nueva_fecha,
+                )
+                avisar(f"Cambios guardados en la prenda {fila.ID}.")
+            except ValueError as e:
+                mostrar_error(e)
+
+        st.markdown("**Otras correcciones**")
         c1, c2 = st.columns(2)
-        if fila.estado == "vendida" and c1.button("Deshacer venta (volver a 'en venta')"):
+        if vendida and c1.button("Deshacer venta (volver a 'en venta')"):
             db.devolver_a_venta(con, fila.id)
-            st.rerun()
+            avisar(f"La prenda {fila.ID} vuelve a estar en venta.")
         if c2.button("Eliminar prenda"):
             db.eliminar_prenda(con, fila.id)
-            st.rerun()
+            avisar(f"Prenda {fila.ID} eliminada.")
